@@ -1,146 +1,171 @@
-# Real-Time Delivery & Rider Tracking System
+Real-Time Delivery & Rider Tracking System
 
-A full-stack delivery platform where customers create orders, nearby riders get matched automatically, and the customer watches the rider move on a live map in real time — no page refresh needed.
+A full-stack delivery platform where customers create orders, nearby riders are matched automatically, and the customer watches the rider move on a live map in real time, with no page refresh.
 
-## What it does
+The focus of this project is the backend architecture: geospatial search, race-free order assignment, real-time sync, and running on multiple servers.
 
-- **Customers** create delivery orders and track their rider live on a map.
-- **Riders** go online, get matched to nearby orders, and share their live GPS location.
-- **Admins** (role exists, basic support) can oversee the system.
+Features
+Sign up and log in as a customer or a rider (JWT authentication, role-based access).
+Customers create delivery orders and track the rider live on a map. After delivery they are sent back to the order page.
+Riders go online with their browser's GPS location, receive nearby order requests instantly, accept one, share live location, and move the order through its stages.
+Nearby rider matching within 5 km using MongoDB geospatial queries.
+Safe order accept: if two riders accept the same order at the same instant, exactly one succeeds.
+Multi-server ready: two backend instances behind an NGINX load balancer, kept in sync with Redis pub/sub.
+How a delivery works
+A customer creates an order with a pickup and a delivery location. Status: SEARCHING_RIDER.
+The server finds online, available riders within 5 km of the pickup (nearest first) and pushes the request to each of them over a WebSocket.
+A rider accepts. Status: RIDER_ASSIGNED. The accept is a single atomic database update, so only one rider can win.
+The rider's browser sends GPS updates over Socket.IO. The server validates each one and forwards it to the customer, whose map marker moves.
+The rider moves the order through RIDER_PICKED_UP, then OUT_FOR_DELIVERY, then DELIVERED. The backend only allows each stage to follow the one before it. The customer sees every change live.
+On DELIVERED the rider becomes available again, and the customer is redirected to the order page.
+Architecture
+React app (Vite, :5173)
+        |
+        |  HTTP + WebSocket
+        v
+NGINX load balancer (:8080, same client -> same server)
+        |                         |
+        v                         v
+  Backend instance 1        Backend instance 2
+        |       \             /       |
+        |        \           /        |
+        v         v         v         v
+     MongoDB     Redis (latest rider location + pub/sub between servers)
+ (users, orders,
+  riders, history)
+Tech stack
+Layer	Tools
+Frontend	React, React Router, Leaflet, OpenStreetMap, Axios, Socket.IO client
+Backend	Node.js, Express, Socket.IO, JWT, bcrypt
+Data	MongoDB (2dsphere geospatial index), Redis
+Deployment	Docker, Docker Compose, NGINX
+Key design decisions
 
-The three things that make this interesting under the hood:
-1. **Finding nearby riders** using real geospatial queries (not just looping through a list and checking distance manually).
-2. **Live location tracking** using WebSockets (Socket.IO), so the customer's map updates instantly as the rider moves.
-3. **Scaling to multiple servers** — the system is built so it can run on more than one backend server at once, using Redis to keep everything in sync.
+Why MongoDB's geospatial search instead of looping through riders? A 2dsphere index is built for "find things near this point" queries. It is faster and more reliable than distance logic written by hand, and results come back nearest first.
 
-## Tech Stack
+Why Redis on top of MongoDB? GPS updates arrive every 1-2 seconds. Writing each one to MongoDB would be slow and wasteful. Redis holds the latest location in memory (it expires after a minute if updates stop), so a customer who opens the page late still sees the rider immediately. A snapshot is saved to MongoDB every 15 seconds for permanent history.
 
-**Frontend:** React, Leaflet (for maps), OpenStreetMap, Axios, Socket.IO client
-**Backend:** Node.js, Express, Socket.IO, JWT (authentication), bcrypt (password hashing)
-**Database:** MongoDB (with geospatial queries), Redis (for live location + scaling)
-**Deployment:** Docker, Docker Compose, NGINX (as a load balancer)
+Why is accepting an order atomic? If two riders tap Accept in the same second, a simple check-then-update could assign the order to both. Here the check and the update are one database operation: "assign this order to me only if its status is still SEARCHING_RIDER". The database guarantees only one request matches. The loser gets a 409 Conflict. Status changes use the same pattern, so skipping a stage or editing another rider's order matches nothing.
 
-## How it works (the simple version)
+Why Redis pub/sub for multiple servers? A rider may be connected to server A while the customer tracking them is on server B. Server A publishes the location update to Redis and server B, which subscribes, delivers it to the customer. NGINX keeps each client on the same server so the Socket.IO handshake works.
 
-1. A customer creates an order with a pickup and delivery location.
-2. The system looks in MongoDB for available riders near the pickup point and instantly pushes the request to each of them over a WebSocket.
-3. A rider accepts the order — this happens safely even if two riders try to accept at the exact same moment (more on that below).
-4. The rider's phone/browser sends their GPS location every few seconds through a WebSocket connection.
-5. The customer's browser receives that location instantly and moves a marker on the map — live, no refreshing.
-6. Redis keeps the rider's most recent location cached, so even a customer who joins late sees where the rider currently is.
-7. The rider moves the order through its stages (picked up → out for delivery → delivered), and the customer sees each status change live. The backend only allows each stage to follow the one before it, and finishing a delivery frees the rider up for the next one.
+Security and validation
+Passwords are hashed with bcrypt, and login attempts are rate limited.
+JWT is checked on API requests and on the Socket.IO connection, so the server always knows who is asking and their role.
+Each delivery has its own private Socket.IO room. The server checks in the database that the user belongs to the order before letting them join.
+Location updates are validated (real numbers in range) and limited to one per second per rider.
+Getting started
 
-## Why some of these choices were made
+Requirements: Docker Desktop and Node.js.
 
-**Why MongoDB's geospatial search instead of just looping through riders and calculating distance manually?**
-MongoDB has a built-in feature (a `2dsphere` index) specifically designed for "find things near this point" queries. It's faster and more reliable than writing that logic by hand.
+1. Create a .env file in the project root:
 
-**Why Redis, on top of MongoDB?**
-MongoDB is great for permanent data (orders, users). But GPS updates come in every 1-2 seconds — writing every single one straight to MongoDB would be wasteful and slow. Redis holds the *latest* location in memory (fast), and only a snapshot gets saved to MongoDB every 15 seconds for permanent history.
-
-**Why does accepting an order need to be "atomic"?**
-Imagine two riders both tap "Accept" on the same order within the same second. Without special handling, both requests could succeed, and the order ends up assigned to two riders at once — a real bug. The fix: the database update itself includes a condition ("only accept if the order is still waiting for a rider"), so the database guarantees only one of those two requests can possibly succeed. This was tested directly — firing two accept requests at the exact same instant — and confirmed only one goes through, every time.
-
-**Why would this need to run on multiple servers?**
-If this app had thousands of riders and customers, one server wouldn't be able to handle all the live WebSocket connections alone. The fix is running multiple copies of the backend behind a load balancer. The tricky part: if a rider is connected to Server A and the customer tracking them is connected to Server B, how does Server B find out about the rider's update? The answer is Redis again — this time using a feature called **pub/sub**, where Server A "publishes" the update and Server B "subscribes" to hear about it. This was tested directly by running two separate backend servers and confirming a location update sent to one correctly reached a customer connected to the other.
-
-## Project Structure
-
-```
-├── app.js                  # Main backend entry point
-├── config/
-│   ├── db.js                # MongoDB connection
-│   ├── redis.js              # Redis connection
-│   └── socket.js             # All real-time (Socket.IO) logic
-├── models/
-│   ├── User.js                # Customers, riders, admins
-│   ├── Order.js                # Delivery orders
-│   ├── Rider.js                 # Rider availability + location
-│   └── LocationHistory.js        # Permanent location snapshots
-├── controllers/
-│   ├── authController.js          # Register / login
-│   ├── orderController.js          # Create / view orders
-│   └── riderController.js           # Availability, nearby search, accept order
-├── routes/                            # API route definitions
-├── frontend/                           # React app (login, tracking map, rider dashboard)
-├── nginx.conf                           # Load balancer config
-├── docker-compose.yml                    # Runs everything together locally
-└── test-*.js / test-*.html                # Manual test scripts and pages
-```
-
-## Running it locally
-
-**Option 1 — with Docker (recommended, runs everything at once):**
-```bash
-docker-compose up --build
-```
-This starts two backend instances, MongoDB, Redis, and an NGINX load balancer. The app is reachable at `http://localhost:8080`.
-
-**Option 2 — running pieces separately (for development):**
-```bash
-# Backend
-npm install
-npm run dev
-
-# Frontend (in a separate terminal)
-cd frontend
-npm install
-npm run dev
-```
-
-**Environment variables needed** (create a `.env` file):
-```
 MONGO_URI=your_mongodb_connection_string
 REDIS_URL=your_redis_connection_string
 JWT_SECRET=choose_a_long_random_string
 FRONTEND_URL=http://localhost:5173
 PORT=5000
-```
 
-## API Overview
+2. Start the backend (two backend instances, MongoDB, Redis and NGINX):
 
-| What | Endpoint |
-|---|---|
-| Register | `POST /api/auth/register` |
-| Login | `POST /api/auth/login` |
-| Create an order | `POST /api/orders` |
-| View my orders | `GET /api/orders` |
-| View one order | `GET /api/orders/:id` |
-| Set rider availability + location | `PATCH /api/riders/availability` |
-| Find nearby riders | `GET /api/riders/nearby` |
-| Accept an order | `POST /api/riders/orders/:orderId/accept` |
-| Update delivery status | `PATCH /api/riders/orders/:orderId/status` |
+bash
+docker-compose up --build
 
-**Real-time events (Socket.IO):**
-- `rider:join-delivery` — join a specific delivery's live updates
-- `rider:location` — rider sends a GPS update
-- `location:update` — customer receives the rider's new position
-- `delivery:new` — a nearby rider is told a new order is waiting
-- `delivery:status` — the customer is told the order moved to its next stage
+The API is available at http://localhost:8080.
 
-## What's been tested
+3. Start the frontend in a second terminal:
 
-- ✅ Full order flow through the actual UI: create order → nearby riders notified instantly → rider accepts → live tracking on the map → picked up → out for delivery → delivered
-- ✅ Status moves forward through each stage (picked up → out for delivery → delivered), and the customer sees each change live
-- ⏳ Not yet tested: that skipping a stage (e.g. jumping straight to "delivered") is rejected. The backend only allows each stage to follow the previous one, but I haven't explicitly run the rejected case yet.
-- ✅ Two riders racing to accept the same order at the exact same instant — confirmed only one ever succeeds
-- ✅ Invalid location data (out-of-range coordinates, wrong data types) correctly rejected
-- ✅ Location updates syncing correctly across two separate backend server instances via Redis
-- ✅ Load balancer (NGINX) correctly keeping a client's connection on the same backend instance
+bash
+cd frontend
+npm install
+npm run dev
 
-## Known limitations (being upfront about what's not fully built)
+Open http://localhost:5173.
 
-- **The frontend is intentionally minimal.** Customers can create an order and track it live, and riders see incoming requests, accept them, and step through the delivery stages. But there's no order history page for customers, and the map only shows the pickup point and the rider (not a separate delivery marker). The focus of this project was the backend architecture — geospatial search, real-time sync, and scaling — not building a polished consumer app.
-- **A rider's active delivery lives only in the browser page.** If the rider refreshes the dashboard mid-delivery, the page forgets it (the order itself stays assigned in the database). A "my active deliveries" endpoint would fix this.
-- **No admin features.** The admin role exists in the user model, but no admin pages or endpoints were built.
-- **No payments, ratings, or order cancellation flow yet.**
-- **GPS spoofing isn't checked** — the system validates that coordinates are *structurally* valid (real numbers, in range), but doesn't detect a rider's location jumping impossibly far in a short time.
-- **The live GCP deployment wasn't completed** — the app was fully built, tested, and run via Docker Compose locally (including the multi-server + load balancer setup), but wasn't pushed to a live cloud environment, given time constraints.
+4. Try a delivery. No command-line steps are needed.
 
-## Possible future improvements
+Open /signup in a normal browser window and create a Rider account.
+Open /signup in a second window (use a private window so the logins stay separate) and create a Customer account.
+In the rider window, click Go Online and allow location access.
+In the customer window, open /customer/create-order. Enter a pickup within 5 km of the rider's location and a delivery point. Longitude comes first, then latitude. To get coordinates, right-click a point in Google Maps and copy the two numbers, then swap their order.
+In the rider window, click Accept, then use the status buttons until the order is delivered. Watch the customer window update live.
 
-- Order list / browse pages for a more complete frontend experience
-- Route-based ETA calculation (currently just straight-line distance for "nearby" search)
-- Push notifications for when the app is in the background
-- Payments and ratings
-- Full production deployment to GCP with managed MongoDB/Redis
+Tip: simulate a moving rider. A laptop's location does not change, so the marker stays still. In Chrome, open DevTools in the rider window (Ctrl+Shift+I), then More tools, then Sensors, and set a custom location. Changing the latitude or longitude moves the rider on the customer's map.
+
+Stop everything:
+
+bash
+docker-compose down       # keep data
+docker-compose down -v    # also erase all users and orders
+Project structure
+├── app.js                    # Backend entry point
+├── config/
+│   ├── db.js                 # MongoDB connection
+│   ├── redis.js              # Redis connection
+│   └── socket.js             # All real-time (Socket.IO) logic
+├── models/                   # User, Order, Rider, LocationHistory
+├── controllers/              # Auth, orders, riders
+├── routes/                   # API route definitions
+├── frontend/
+│   └── src/
+│       ├── api.js            # Axios instance that attaches the JWT
+│       ├── App.jsx           # Routes
+│       ├── components/
+│       │   └── Navbar.jsx    # Shows the logged-in role and a Logout button
+│       └── pages/
+│           ├── Login.jsx
+│           ├── Signup.jsx
+│           ├── CreateOrder.jsx
+│           ├── CustomerTracking.jsx
+│           └── RiderDashboard.jsx
+├── nginx.conf                # Load balancer config
+├── docker-compose.yml        # Runs everything locally
+└── test-*.js / test-*.html   # Manual test scripts and pages
+API overview
+What	Endpoint
+Register	POST /api/auth/register
+Login	POST /api/auth/login
+Create an order	POST /api/orders
+View my orders	GET /api/orders
+View one order	GET /api/orders/:id
+Create rider profile	POST /api/riders/setup
+Set rider availability and location	PATCH /api/riders/availability
+Find nearby riders	GET /api/riders/nearby
+Accept an order	POST /api/riders/orders/:orderId/accept
+Update delivery status	PATCH /api/riders/orders/:orderId/status
+
+Socket.IO events
+
+Event	Meaning
+rider:join-delivery	Join one delivery's private room
+rider:location	Rider sends a GPS update
+location:update	Customer receives the rider's new position
+delivery:new	A nearby rider is told a new order is waiting
+delivery:status	The customer is told the order moved to its next stage
+What has been tested
+✅ Full flow through the UI: sign up, go online, create order, riders notified, accept, live tracking, picked up, out for delivery, delivered, redirect
+✅ Live marker movement on the customer's map, using simulated GPS locations
+✅ Two riders accepting the same order at the same instant: exactly one succeeds (test-race-condition.js)
+✅ Invalid location data (out-of-range coordinates, wrong data types) is rejected (test-invalid-location.js)
+✅ Location updates reach a customer connected to a different backend instance, through Redis
+✅ NGINX keeps a client on the same backend instance
+⏳ Not yet tested: that skipping a stage (for example jumping straight to DELIVERED) is rejected. The code only allows each stage after the previous one, but I have not run the rejected case.
+⏳ Not yet tested: behavior under heavy load.
+Known limitations
+Nearby search uses the rider's last saved location, not their live position. Live updates go to Redis and the customer's map, but only a snapshot reaches MongoDB. Refreshing the saved location on a timer would fix this.
+A rider who closes the app without going offline still looks online and can be picked for an order they never see.
+Rider availability is not atomic. The order accept is atomic, but the rider's availability is checked and updated in separate steps, so in rare timing a rider could accept two orders at once.
+A rider's active delivery lives only in the browser page. If the rider refreshes mid-delivery, the page forgets it, though the order stays assigned in the database. A "my active deliveries" endpoint would fix this.
+The frontend is minimal. The order form takes raw coordinates instead of a map picker, there is no order history page, and there is no route guard on frontend pages.
+No admin features. The admin role exists in the user model, but no admin pages or endpoints were built.
+No payments, ratings, or order cancellation.
+GPS spoofing is not detected. Coordinates are checked for being valid numbers in range, but a location jumping impossibly far in a short time is not flagged.
+NGINX is a single point of failure, and the app has not been deployed to the cloud. It runs locally through Docker Compose, including the multi-server and load balancer setup.
+Possible future improvements
+Fix the saved-location and offline gaps, then add order cancellation with a timeout for orders nobody accepts
+Make rider availability updates atomic
+Order history and a map picker for locations
+Route-based ETA instead of straight-line distance
+Push notifications when the app is in the background
+Payments and ratings
+Deployment to GCP with managed MongoDB and Redis, plus load testing
